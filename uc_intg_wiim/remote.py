@@ -5,6 +5,7 @@ WiiM Remote entity with custom UI pages.
 :license: MPL-2.0, see LICENSE for more details.
 """
 
+import asyncio
 import logging
 from typing import Any
 
@@ -55,18 +56,30 @@ class WiiMRemote(RemoteEntity):
     async def _handle_command(
         self, entity: remote.Remote, cmd_id: str, params: dict[str, Any] | None
     ) -> StatusCodes:
-        if cmd_id != remote.Commands.SEND_CMD:
+        params = params or {}
+        if cmd_id == remote.Commands.SEND_CMD:
+            command = params.get("command", "")
+            if not command:
+                return StatusCodes.BAD_REQUEST
+            commands = [command] * max(1, int(params.get("repeat", 1) or 1))
+        elif cmd_id == remote.Commands.SEND_CMD_SEQUENCE:
+            sequence = params.get("sequence", [])
+            commands = sequence.split(",") if isinstance(sequence, str) else list(sequence or [])
+            if not commands:
+                return StatusCodes.BAD_REQUEST
+        else:
             return StatusCodes.NOT_IMPLEMENTED
 
-        command = params.get("command", "") if params else ""
-        if not command:
-            return StatusCodes.BAD_REQUEST
-
-        _LOG.info("[%s] Send command: %s", self.id, command)
-
+        delay = int(params.get("delay", 0) or 0) / 1000
         try:
-            result = await self._dispatch_command(command)
-            return StatusCodes.OK if result else StatusCodes.SERVER_ERROR
+            for index, command in enumerate(commands):
+                command = str(command).strip()
+                _LOG.info("[%s] Send command: %s", self.id, command)
+                if not await self._dispatch_command(command):
+                    return StatusCodes.SERVER_ERROR
+                if delay and index < len(commands) - 1:
+                    await asyncio.sleep(delay)
+            return StatusCodes.OK
         except Exception as err:
             _LOG.error("[%s] Command error: %s", self.id, err)
             return StatusCodes.SERVER_ERROR

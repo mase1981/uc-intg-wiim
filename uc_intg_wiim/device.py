@@ -38,6 +38,8 @@ class WiiMDevice(PollingDevice):
         super().__init__(device_config, poll_interval=WIIM_POLL_INTERVAL, **kwargs)
         self._device_config = device_config
         self._client: WiiMClient | None = None
+        self._connect_lock = asyncio.Lock()
+        self._setup_done: bool = False
 
         self._state: str = "UNAVAILABLE"
         self._volume: int = 0
@@ -93,15 +95,25 @@ class WiiMDevice(PollingDevice):
     def log_id(self) -> str:
         return f"{self.name} ({self.address})"
 
+    async def connect(self) -> bool:
+        async with self._connect_lock:
+            return await super().connect()
+
     async def establish_connection(self) -> WiiMClient:
         self._client = WiiMClient(self._device_config.host)
+        self._setup_done = False
         await self._client.connect()
 
         if not await self._test_connection_with_retry():
-            await self._client.close()
-            self._client = None
-            raise ConnectionError(f"Cannot reach WiiM device at {self._device_config.host}")
+            _LOG.warning("[%s] Device not reachable yet, will keep retrying", self.log_id)
+            self._state = "UNAVAILABLE"
+            self.push_update()
+            return self._client
 
+        await self._complete_setup()
+        return self._client
+
+    async def _complete_setup(self) -> None:
         await self._discover_capabilities()
         await self._fetch_device_info()
         try:
@@ -111,19 +123,26 @@ class WiiMDevice(PollingDevice):
 
         self._consecutive_poll_errors = 0
         self._state = "ON"
+        self._setup_done = True
         _LOG.info("[%s] Connected successfully", self.log_id)
-        return self._client
 
     async def poll_device(self) -> None:
         if not self._client:
             return
+        if not self._setup_done:
+            if not await self._client.test_connection():
+                return
+            await self._complete_setup()
+            self.push_update()
+            return
+        was_unavailable = self._state == "UNAVAILABLE"
         try:
             await self._update_player_state()
             if self._consecutive_poll_errors > 0:
                 _LOG.info("[%s] Poll recovered after %d error(s)", self.log_id, self._consecutive_poll_errors)
             self._consecutive_poll_errors = 0
-            if self._state == "UNAVAILABLE":
-                self._state = "ON"
+            if was_unavailable:
+                self._last_snapshot = None
                 self.events.emit(DeviceEvents.CONNECTED, self.identifier)
             self._push_if_changed()
         except Exception as err:
@@ -144,11 +163,12 @@ class WiiMDevice(PollingDevice):
                     self.events.emit(DeviceEvents.DISCONNECTED, self.identifier)
 
     async def disconnect(self) -> None:
-        if self._client:
-            await self._client.close()
-            self._client = None
-        self._state = "UNAVAILABLE"
-        await super().disconnect()
+        async with self._connect_lock:
+            if self._client:
+                await self._client.close()
+                self._client = None
+            self._state = "UNAVAILABLE"
+            await super().disconnect()
 
     async def _reset_client(self) -> None:
         if self._client:
